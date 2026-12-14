@@ -4,22 +4,6 @@
 
 这是非官方实验项目。使用者须拥有相应的 jAccount 和资源访问权限，并遵守学校与出版商的使用条款。项目不修改系统代理、路由、DNS 或 Clash 配置。
 
-## 先读一篇 ScienceDirect 论文
-
-准备好 Git、Python 3.9 或更新版本，以及安装在 `/Applications` 下的 Google Chrome。CARSI 模式无需编译 Go 程序，也无需将密码保存到本地。
-
-```sh
-git clone https://github.com/negativeone-fan/SJTU-Link.git
-cd SJTU-Link
-./bin/sjtu-reader carsi
-```
-
-1. 在临时 Chrome 窗口中，确认统一身份认证页域名为 `jaccount.sjtu.edu.cn`，再自行登录。
-2. 如果登录后停在首页，在**同一窗口**打开[示例论文 1](https://www.sciencedirect.com/science/article/pii/S0021999126005413)，或粘贴要阅读的其他 ScienceDirect 文章链接。
-3. 查看页面是否显示上海交通大学的机构名称和 **View PDF**。下载时将文件保存到常规下载目录。
-
-登录入口参考[交大图书馆 ScienceDirect 数据库说明](https://old.lib.sjtu.edu.cn/f/database/database_detail.shtml?id=33)。启动器仅为临时 Chrome 进程指定直连。退出该进程后，启动器会清理临时浏览器配置。下次打开需要重新登录。
-
 ## 需要校园 IP 时使用学生 VPN
 
 已在 Apple Silicon Mac 上验证。编译需要 Go 1.27.5 或更新版本。先在仓库根目录运行以下命令。
