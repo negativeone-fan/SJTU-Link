@@ -1,0 +1,118 @@
+package profile
+
+import (
+	"bytes"
+	"github.com/wsm25/swan"
+	x "github.com/wsm25/swan/xcrypto"
+	"io"
+	"net"
+	"time"
+)
+
+// Valid IPv4/UDP datagrams, with UDP checksum omitted as allowed for IPv4.
+func packet(reverse bool, n int) []byte {
+	a, b := []byte{192, 0, 2, 10}, []byte{198, 51, 100, 7}
+	if reverse {
+		a, b = b, a
+	}
+	h := join([]byte{0x45, 0}, u16(28+n), []byte{0, 1, 0, 0, 64, 17, 0, 0}, a, b)
+	sum := 0
+	for i := 0; i < 20; i += 2 {
+		sum += int(be.Uint16(h[i:]))
+	}
+	for sum > 65535 {
+		sum = (sum & 65535) + (sum >> 16)
+	}
+	be.PutUint16(h[10:], ^uint16(sum))
+	return join(h, u16(3030), u16(3030), u16(n+8), u16(0), bytes.Repeat(a[:1], n))
+}
+func espBody(b []byte) []byte {
+	pad := (4 - (len(b)+2)%4) % 4
+	b = bytes.Clone(b)
+	for i := 1; i <= pad; i++ {
+		b = append(b, byte(i))
+	}
+	return append(b, byte(pad), 4)
+}
+func frame(key []byte, spi, seq uint32, b []byte) []byte {
+	h := join(u32(spi), u32(seq))
+	iv := check(x.GenerateNonce(32))[:8]
+	return join(h, iv, gcm(key).Seal(nil, join(key[32:], iv), espBody(b), h))
+}
+func (p *peer) traffic(tun *swan.Tunnel) {
+	t := p.t
+	a := tun.Assigned()
+	sa := tun.ChildSA()
+	if !a.InternalIPv4.Equal(net.ParseIP("192.0.2.10")) || len(a.DNS4) != 1 || !a.DNS4[0].Equal(net.ParseIP("192.0.2.53")) || sa.InboundSPI != p.spiI || sa.OutboundSPI != p.spiR {
+		t.Fatal("CP or CHILD_SA mismatch")
+	}
+	keys := check(x.DeriveChildKeys(p.sel.PRF, p.keys.SKd, p.ni, p.nr, nil, p.sel.Encryption, p.sel.Integrity))
+	var last []byte
+	for i, n := range []int{1, 257, 1300, 64} {
+		seq := uint32(i + 1)
+		pkt := packet(false, n)
+		if check(tun.Write(pkt)) != len(pkt) {
+			t.Fatal("short write")
+		}
+		d := p.recv()
+		if len(d) < 32 || be.Uint32(d) != p.spiR || be.Uint32(d[4:]) != seq {
+			t.Fatalf("ESP header mismatch seq=%d length=%d", seq, len(d))
+		}
+		k := keys.SKei
+		clear := check(gcm(k).Open(nil, join(k[32:], d[8:16]), d[16:], d[:8]))
+		if !bytes.Equal(clear, espBody(pkt)) || bytes.Contains(d, pkt) {
+			t.Fatal("outbound ESP mismatch")
+		}
+		want := packet(true, n)
+		if seq == 2 {
+			p.in <- last
+			p.in <- frame(keys.SKer, p.spiI^1, seq, packet(true, 23))
+			bad := frame(keys.SKer, p.spiI, seq, packet(true, 17))
+			bad[len(bad)-1] ^= 1
+			p.in <- bad
+		}
+		last = frame(keys.SKer, p.spiI, seq, want)
+		p.in <- bytes.Clone(last)
+		got := make(chan []byte, 1)
+		go func() {
+			buf := make([]byte, 2048)
+			size, err := tun.Read(buf)
+			if err != nil {
+				got <- nil
+				return
+			}
+			got <- buf[:size]
+		}()
+		select {
+		case b := <-got:
+			if !bytes.Equal(b, want) {
+				t.Fatalf("unexpected inbound seq %d length %d", seq, len(b))
+			}
+		case <-time.After(time.Second):
+			t.Fatal("ESP read timeout")
+		}
+	}
+	t.Log("ESP IPv4/UDP bidirectional delivery, replay, unknown SPI and altered tag checks passed")
+	done := make(chan error, 1)
+	go func() { done <- tun.Close() }()
+	for _, want := range [][]byte{join([]byte{3, 4, 0, 1}, u32(p.spiI)), {1, 0, 0, 0}} {
+		if !bytes.Equal(p.requestOf(37)[42], want) {
+			t.Fatal("incorrect DELETE")
+		}
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("close timeout")
+	}
+	if _, err := tun.Write(packet(false, 1)); err != io.ErrClosedPipe {
+		t.Fatal("write after close", err)
+	}
+	if _, err := tun.Read(make([]byte, 2048)); err != io.EOF {
+		t.Fatal("read after close", err)
+	}
+	t.Log("CHILD_SA and IKE_SA DELETE transmitted in order, tunnel closed")
+}

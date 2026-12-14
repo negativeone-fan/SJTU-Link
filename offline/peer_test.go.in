@@ -1,0 +1,257 @@
+package profile
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"io"
+	"math/big"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wsm25/swan"
+	"github.com/wsm25/swan/control"
+	"github.com/wsm25/swan/eap/peap"
+	"github.com/wsm25/swan/wire"
+	"github.com/wsm25/swan/wire/payload"
+	x "github.com/wsm25/swan/xcrypto"
+)
+
+// Memory-only NAT-T datagrams. No sockets, system trust changes or real identities.
+type link struct {
+	in, out chan []byte
+	stop    chan struct{}
+	once    sync.Once
+}
+
+func (l *link) Read(b []byte) (int, error) {
+	select {
+	case <-l.stop:
+		return 0, io.EOF
+	case <-time.After(100 * time.Millisecond):
+		b[0] = 0xff
+		return 1, nil // NAT-T keepalive releases blocked reads on shutdown
+	case p := <-l.in:
+		if len(b) < len(p) {
+			return 0, io.ErrShortBuffer
+		}
+		return copy(b, p), nil
+	}
+}
+func (l *link) Write(b []byte) (int, error) {
+	select {
+	case <-l.stop:
+		return 0, io.ErrClosedPipe
+	case l.out <- bytes.Clone(b):
+		return len(b), nil
+	}
+}
+func (l *link) Close() error { l.once.Do(func() { close(l.stop) }); return nil }
+
+type result struct {
+	tun *swan.Tunnel
+	err error
+}
+type peer struct {
+	t *testing.T
+	*link
+	ready                          chan result
+	badRadius                      bool
+	cfg                            swan.Config
+	sel                            *x.Selection
+	keys                           *x.IKEKeys
+	initI, initR, ni, nr, idi, idr []byte
+	gateway, radius                tls.Certificate
+	spiI, spiR                     uint32
+	req                            []byte
+	id                             uint32
+}
+
+func check[T any](a T, e error) T {
+	if e != nil {
+		panic(e)
+	}
+	return a
+}
+func certs(gw, aaa string) (*x509.Certificate, tls.Certificate, tls.Certificate) {
+	key := func() *ecdsa.PrivateKey { return check(ecdsa.GenerateKey(elliptic.P256(), rand.Reader)) }
+	k := key()
+	now := time.Now()
+	ca := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), BasicConstraintsValid: true, IsCA: true, KeyUsage: x509.KeyUsageCertSign}
+	ca = check(x509.ParseCertificate(check(x509.CreateCertificate(rand.Reader, ca, ca, &k.PublicKey, k))))
+	leaf := func(id int64, name string) tls.Certificate {
+		sk := key()
+		c := &x509.Certificate{SerialNumber: big.NewInt(id), DNSNames: []string{name}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+		return tls.Certificate{Certificate: [][]byte{check(x509.CreateCertificate(rand.Reader, c, ca, &sk.PublicKey, k))}, PrivateKey: sk}
+	}
+	return ca, leaf(2, gw), leaf(3, aaa)
+}
+func start(t *testing.T, gw, aaa string) *peer {
+	ca, g, r := certs(gw, aaa)
+	control.OfflineCA = ca
+	peap.OfflineCA = ca
+	l := &link{in: make(chan []byte, 32), out: make(chan []byte, 32), stop: make(chan struct{})}
+	c := check(Student(net.ParseIP("192.0.2.1")))
+	c.LocalIP = net.ParseIP("192.0.2.2")
+	c.IDI = "offline"
+	c.EAP.Identity = "offline"
+	c.EAP.Password = "test-only"
+	s := check(swan.NewSession(l, &c))
+	p := &peer{t: t, link: l, badRadius: aaa != Radius, cfg: c, gateway: g, radius: r, ready: make(chan result, 1)}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	t.Cleanup(func() {
+		cancel()
+		l.Close()
+		end, stop := context.WithTimeout(context.Background(), time.Second)
+		defer stop()
+		s.Stop(end)
+		control.OfflineCA = nil
+		peap.OfflineCA = nil
+	})
+	go func() { tun, e := s.Start(ctx); p.ready <- result{tun, e} }()
+	return p
+}
+func (p *peer) recv() []byte {
+	p.t.Helper()
+	select {
+	case b := <-p.out:
+		return b
+	case r := <-p.ready:
+		p.t.Fatalf("early session completion id=%d: %v", p.id, r.err)
+	case <-time.After(8 * time.Second):
+		p.t.Fatalf("timed out id=%d", p.id)
+	}
+	return nil
+}
+
+var be = binary.BigEndian
+
+func join(s ...[]byte) []byte { return bytes.Join(s, nil) }
+func u16(n int) []byte        { return be.AppendUint16(nil, uint16(n)) }
+func u32(n uint32) []byte     { return be.AppendUint32(nil, n) }
+func u64(n uint64) []byte     { return be.AppendUint64(nil, n) }
+
+type part struct {
+	k byte
+	b []byte
+}
+
+func chain(xs ...part) []byte {
+	var b []byte
+	for i, a := range xs {
+		var next byte
+		if i+1 < len(xs) {
+			next = xs[i+1].k
+		}
+		b = join(b, []byte{next, 0}, u16(len(a.b)+4), a.b)
+	}
+	return b
+}
+func (p *peer) header(first, exchange byte, n int) []byte {
+	return join(p.initI[:8], u64(12345678), []byte{first, 0x20, exchange, 0x20}, u32(p.id), u32(uint32(28+n)))
+}
+func parse(body []byte, first byte) map[byte][]byte {
+	parts, _, err := wire.ParsePayloads(body, wire.PayloadType(first), false)
+	if err != nil {
+		panic(err)
+	}
+	m := map[byte][]byte{}
+	for _, a := range parts {
+		m[byte(a.Type)] = a.Body
+	}
+	return m
+}
+func (p *peer) init() {
+	b := p.recv()
+	if len(b) < 32 || be.Uint32(b) != 0 || b[22] != 34 {
+		p.t.Fatal("expected NAT-T IKE_SA_INIT")
+	}
+	p.initI = b[4:]
+	m := parse(b[32:], b[20])
+	p.ni = m[40]
+	p.nr = check(x.GenerateNonce(32))
+	ke := check(payload.ParseKE(m[34]))
+	dh := check(x.GenerateDH(ke.DHGroup))
+	pub := check(dh.PublicBytes())
+	shared := check(dh.ECDH(ke.Data))
+	a := &p.cfg.IKEProposals[0]
+	p.sel = check(a.Select(a))
+	seed := check(x.SKEYSEED(p.sel.PRF, p.ni, p.nr, shared))
+	p.keys = check(x.DeriveIKEKeys(p.sel.PRF, seed, p.ni, p.nr, be.Uint64(p.initI), 12345678, p.sel.Encryption, p.sel.Integrity))
+	body := chain(part{33, m[33]}, part{34, join(m[34][:4], pub)}, part{40, p.nr}, part{41, []byte{0, 0, 0x40, 0x2f, 0, 2}})
+	p.initR = join(p.header(33, 34, len(body)), body)
+	p.in <- join(u32(0), p.initR)
+}
+func gcm(key []byte) cipher.AEAD { return check(cipher.NewGCM(check(aes.NewCipher(key[:32])))) }
+func (p *peer) request() map[byte][]byte {
+	return p.requestOf(35)
+}
+func (p *peer) requestOf(exchange byte) map[byte][]byte {
+	b := p.recv()[4:]
+	p.id++
+	if len(b) < 56 || b[16] != 46 || b[18] != exchange || be.Uint32(b[20:]) != p.id {
+		p.t.Fatalf("unexpected request id %d", p.id)
+	}
+	key := p.keys.SKei
+	clear := check(gcm(key).Open(nil, join(key[32:], b[32:40]), b[40:], b[:32]))
+	return parse(clear[:len(clear)-1-int(clear[len(clear)-1])], b[28])
+}
+func (p *peer) respond(xs ...part) {
+	body := chain(xs...)
+	pad := (3 - len(body)%4)
+	body = append(body, make([]byte, pad)...)
+	body = append(body, byte(pad))
+	n := 4 + 8 + len(body) + 16
+	aad := join(p.header(46, 35, n), []byte{xs[0].k, 0}, u16(n))
+	iv := u64(uint64(p.id))
+	key := p.keys.SKer
+	p.in <- join(u32(0), aad, iv, gcm(key).Seal(nil, join(key[32:], iv), body, aad))
+}
+func (p *peer) signed(server bool) []byte {
+	k, id, raw, nonce := p.keys.SKpi, p.idi, p.initI, p.nr
+	if server {
+		k, id, raw, nonce = p.keys.SKpr, p.idr, p.initR, p.ni
+	}
+	return join(raw, nonce, check(x.MACedID(p.sel.PRF, k, id)))
+}
+func (p *peer) bootstrap() {
+	p.init()
+	m := p.request()
+	p.idi = m[35]
+	p.idr = join([]byte{2, 0, 0, 0}, []byte(Gateway))
+	p.req = m[33]
+	sa := check(payload.ParseSA(p.req))
+	p.spiI = be.Uint32(sa.Proposals[0].SPI)
+	p.spiR = 0x10203040
+	digest := sha256.Sum256(p.signed(true))
+	sig := check(ecdsa.SignASN1(rand.Reader, p.gateway.PrivateKey.(*ecdsa.PrivateKey), digest[:]))
+	alg := []byte{14, 0, 0, 0, 12, 0x30, 10, 6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2}
+	p.respond(part{36, p.idr}, part{37, join([]byte{4}, p.gateway.Certificate[0])}, part{39, join(alg, sig)}, part{48, []byte{1, 1, 0, 5, 1}})
+}
+func (p *peer) expectError(want string) {
+	select {
+	case r := <-p.ready:
+		if r.tun != nil || r.err == nil || !strings.Contains(r.err.Error(), want) {
+			p.t.Fatalf("expected rejection containing %q, got %v", want, r.err)
+		}
+		p.t.Logf("rejected: %v", r.err)
+	case <-time.After(8 * time.Second):
+		p.t.Fatal("timeout waiting for rejection at", p.id)
+	}
+}
+func TestWrongGateway(t *testing.T) {
+	p := start(t, "wrong.invalid", Radius)
+	p.bootstrap()
+	p.expectError("does not match IDr FQDN")
+}

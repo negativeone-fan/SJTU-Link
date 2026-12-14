@@ -1,0 +1,181 @@
+package profile
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/tls"
+	"github.com/wsm25/swan/eap/mschapv2"
+	"github.com/wsm25/swan/eap/peap"
+	"github.com/wsm25/swan/wire/payload"
+	x "github.com/wsm25/swan/xcrypto"
+	"net"
+	"testing"
+	"time"
+)
+
+// Each TLS read boundary transfers the buffered server flight into PEAP.
+type flight struct {
+	net.Conn
+	pending bytes.Buffer
+	next    chan []byte
+}
+
+func (f *flight) Write(b []byte) (int, error) { return f.pending.Write(b) }
+func (f *flight) take() []byte                { b := bytes.Clone(f.pending.Bytes()); f.pending.Reset(); return b }
+func (f *flight) Read(b []byte) (int, error) {
+	if f.pending.Len() > 0 {
+		f.next <- f.take()
+	}
+	return f.Conn.Read(b)
+}
+func (p *peer) outer(flags byte, data []byte) {
+	b := join([]byte{1, byte(p.id)}, u16(6+len(data)), []byte{25, flags}, data)
+	p.respond(part{48, b})
+}
+func (p *peer) response() []byte {
+	var whole []byte
+	for {
+		b := p.request()[48]
+		if len(b) < 6 || b[0] != 2 || b[1] != byte(p.id-1) || b[4] != 25 || int(be.Uint16(b[2:])) != len(b) {
+			p.t.Fatal("invalid PEAP response")
+		}
+		off := 6
+		if b[5]&128 != 0 {
+			off += 4
+		}
+		whole = append(whole, b[off:]...)
+		if b[5]&64 == 0 {
+			return whole
+		}
+		p.outer(0, nil)
+	}
+}
+func (p *peer) hello() (*flight, *tls.Conn, net.Conn) {
+	p.bootstrap()
+	b := p.request()[48]
+	if len(b) < 5 || b[4] != 1 || string(b[5:]) != "offline" {
+		p.t.Fatal("identity mismatch")
+	}
+	p.outer(32, nil)
+	hello := p.response()
+	server, bridge := net.Pipe()
+	p.t.Cleanup(func() { server.Close(); bridge.Close() })
+	server.SetDeadline(time.Now().Add(6 * time.Second))
+	bridge.SetDeadline(time.Now().Add(6 * time.Second))
+	f := &flight{Conn: server, next: make(chan []byte, 3)}
+	c := tls.Server(f, &tls.Config{Certificates: []tls.Certificate{p.radius}, MinVersion: tls.VersionTLS13, SessionTicketsDisabled: true, CurvePreferences: []tls.CurveID{tls.X25519}})
+	done := make(chan error, 1)
+	go func() { done <- c.Handshake() }()
+	check(bridge.Write(hello))
+	select {
+	case records := <-f.next:
+		// Force a split flight to exercise the PEAP fragment/ack path.
+		n := len(records) / 2
+		p.outer(0xc0, join(u32(uint32(len(records))), records[:n]))
+		if len(p.response()) != 0 {
+			p.t.Fatal("expected fragment ack")
+		}
+		p.outer(0, records[n:])
+	case err := <-done:
+		p.t.Fatalf("server hello: %v", err)
+	case <-time.After(2 * time.Second):
+		p.t.Fatal("no TLS server flight")
+	}
+
+	if p.badRadius {
+		p.expectError("wrong.invalid")
+		return nil, nil, nil
+	}
+	check(bridge.Write(p.response()))
+	if err := <-done; err != nil {
+		p.t.Fatal(err)
+	}
+	if c.ConnectionState().ServerName != Radius {
+		p.t.Fatal("unexpected PEAP SNI")
+	}
+	return f, c, bridge
+}
+func TestWrongRadius(t *testing.T) { p := start(t, Gateway, "wrong.invalid"); p.hello() }
+func (p *peer) login(reject bool) []byte {
+	f, c, bridge := p.hello()
+	round := func(body []byte) []byte {
+		check(c.Write(body))
+		p.outer(0, f.take())
+		record := p.response()
+		if len(record) == 0 {
+			p.t.Fatal("empty response")
+		}
+		write := make(chan error, 1)
+		go func() { _, err := bridge.Write(record); write <- err }()
+		out := make([]byte, 2048)
+		n := check(c.Read(out))
+		if err := <-write; err != nil {
+			p.t.Fatal(err)
+		}
+		return out[:n]
+	}
+	if !bytes.Equal(round([]byte{1, 1, 0, 5, 1}), join([]byte{1}, []byte("offline"))) {
+		p.t.Fatal("inner identity")
+	}
+	var challenge [16]byte
+	check(rand.Read(challenge[:]))
+	b := round(join([]byte{26, 1, 7, 0, 22, 16}, challenge[:], []byte("x")))
+	if len(b) < 55 || b[0] != 26 || b[1] != 2 || b[2] != 7 || b[5] != 49 || string(b[55:]) != "offline" {
+		p.t.Fatalf("bad MSCHAPv2 shape len %d", len(b))
+	}
+	nt, proof, err := mschapv2.FixtureProof([16]byte(b[6:22]), challenge)
+	if err != nil || !bytes.Equal(nt[:], b[30:54]) {
+		p.t.Fatal("MSCHAPv2 response mismatch")
+	}
+	if reject {
+		bad := []byte(proof)
+		if bad[0] == '0' {
+			bad[0] = '1'
+		} else {
+			bad[0] = '0'
+		}
+		check(c.Write(join([]byte{26, 3, 7, 0, 46}, []byte("S="), bad)))
+		p.outer(0, f.take())
+		p.expectError("authenticator response mismatch")
+		return nil
+	}
+	if !bytes.Equal(round(join([]byte{26, 3, 7, 0, 46}, []byte("S="+proof))), []byte{26, 3}) {
+		p.t.Fatal("MSCHAPv2 confirmation")
+	}
+	if !bytes.Equal(round([]byte{1, 8, 0, 11, 33, 128, 3, 0, 2, 0, 1}), []byte{2, 8, 0, 11, 33, 128, 3, 0, 2, 0, 1}) {
+		p.t.Fatal("inner success confirmation")
+	}
+	state := c.ConnectionState()
+	msk := check(state.ExportKeyingMaterial(peap.ExportLabelRFC, []byte{peap.ExportContextPEAP}, 128))[:64]
+	p.respond(part{48, []byte{3, byte(p.id - 1), 0, 4}})
+	return msk
+}
+func TestWrongProof(t *testing.T) { start(t, Gateway, Radius).login(true) }
+func (p *peer) finish(msk []byte) {
+	m := p.request()
+	if !bytes.Equal(m[39], join([]byte{2, 0, 0, 0}, check(x.AuthMAC(p.sel.PRF, msk, p.signed(false))))) {
+		p.t.Fatal("client final AUTH invalid")
+	}
+	auth := join([]byte{2, 0, 0, 0}, check(x.AuthMAC(p.sel.PRF, msk, p.signed(true))))
+	sa := check(payload.ParseSA(p.req))
+	sa.Proposals = sa.Proposals[:1]
+	sa.Proposals[0].SPI = u32(p.spiR)
+	ts := func(lo, hi []byte) []byte { return join([]byte{1, 0, 0, 0, 7, 0, 0, 16, 0, 0, 255, 255}, lo, hi) }
+	ip := []byte{192, 0, 2, 10}
+	cp := join([]byte{2, 0, 0, 0, 0, 1, 0, 4}, ip, []byte{0, 3, 0, 4, 192, 0, 2, 53})
+	p.respond(part{39, auth}, part{47, cp}, part{33, payload.AppendSA(nil, sa)}, part{44, ts(ip, ip)}, part{45, ts(u32(0), u32(0xffffffff))})
+}
+func TestFull(t *testing.T) {
+	p := start(t, Gateway, Radius)
+	p.finish(p.login(false))
+	select {
+	case r := <-p.ready:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		t.Log("tunnel", r.tun.Assigned())
+		p.traffic(r.tun)
+	case <-time.After(3 * time.Second):
+		t.Fatal("tunnel timeout")
+	}
+}

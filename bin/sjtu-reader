@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Interactive Chrome, no debugging port or automation. Keep normal profiles untouched."""
+import os, re, sys, tempfile, subprocess, signal, threading
+from pathlib import Path
+os.umask(0o077)
+from urllib.parse import urlencode
+article="https://www.sciencedirect.com/science/article/pii/S0021999126005413"
+router="https://www.sciencedirect.com/user/router/shib?"+urlencode({"targetURL":article})
+carsi="https://auth.elsevier.com/ShibAuth/institutionLogin?"+urlencode({"entityID":"https://jaccount.sjtu.edu.cn/idp/shibboleth","appReturnURL":router})
+chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+mode=sys.argv[1] if len(sys.argv)>1 else "carsi"
+if mode not in ("carsi","vpn"):sys.exit("sjtu-reader [carsi|vpn]")
+vpn=None
+with tempfile.TemporaryDirectory(prefix="sjtu-reader-") as profile:
+    args=[chrome,"--user-data-dir="+profile,"--no-first-run","--no-default-browser-check","--disable-sync","--disable-background-networking","--disable-quic","--disable-background-mode"]
+    try:
+        if mode=="vpn":
+            vpn=subprocess.Popen([Path(__file__).resolve().with_name("sjtu-academic"),"serve"],stdout=subprocess.PIPE,text=True)
+            for line in vpn.stdout:
+                if line.startswith("READY "):
+                    addr=line.split()[1]
+                    if not re.fullmatch(r"127\.0\.0\.1:[0-9]+",addr):raise RuntimeError("bad listener")
+                    args+=["--proxy-server=socks5://"+addr,"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"]
+                    break
+            else:raise RuntimeError("no tunnel")
+            threading.Thread(target=lambda: __import__("collections").deque(vpn.stdout,maxlen=0),daemon=True).start()
+        else:
+            args+=["--no-proxy-server"]
+        with subprocess.Popen(args+[carsi if mode=="carsi" else article],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) as child:
+            print("若登录后停留在首页，请在同一窗口访问",article,flush=True)
+            try:child.wait()
+            except KeyboardInterrupt:
+                child.terminate()
+                child.wait()
+    finally:
+        if vpn and vpn.poll() is None:
+            vpn.send_signal(signal.SIGINT)
+            vpn.wait(timeout=15)
